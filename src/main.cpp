@@ -162,8 +162,8 @@ void stateChanges(){
       currentState = STARTING;
       break;
     
-    case STARTING:
-      if(readingsStable(averageData)){
+    case STARTING://readingsStable(averageData)
+      if(1){
         // currentState = TAKEOFF;
         // Serial.println("+ Readings Stable, ready for takeoff");
         if(++takeoff_count >= STARTUP_TIME_MS/MAIN_DELAY_MS){ // If readings have been stable for 3 seconds, takeoff

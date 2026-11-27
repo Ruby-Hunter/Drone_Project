@@ -40,8 +40,8 @@ const float GYRO_DPS = 131.0f; // Divide raw data by this for Degrees Per Second
 const float PRESSURE_CHANGE_TO_ALTITUDE_MM = 0.0001f; // 1 hPa = 0.01 m altitude
 
 // Thresholds
-const float ALTITUDE_THRESHOLD_MM = 25.0f; // in mm
-const float MOTION_THRESHOLD = 0.1f;  // in G's
+const float ALTITUDE_THRESHOLD_MM = 10.0f; // in mm
+const float MOTION_THRESHOLD = 0.03f;  // in G's
 const float PRESSURE_THRESHOLD_HPA = 0.01f; // In hPa
 const uint8_t MOVEMENT_THRESHOLD = 10;
 
@@ -61,9 +61,9 @@ const float P_ROLL = 3.2;
 const float I_ROLL = 2;
 const float D_ROLL = 1.8;
 
-const float P_ALTITUDE = 0.4;
-const float I_ALTITUDE = 0.2;
-const float D_ALTITUDE = 0.2;
+const float P_ALTITUDE = 1;
+const float I_ALTITUDE = 0.7;
+const float D_ALTITUDE = 0.8;
 
 const float P_YAW = 2;
 const float I_YAW = 1;
@@ -85,7 +85,7 @@ const uint16_t MAX_HOVER_SPEED = 1600;
 const uint16_t MAX_SPEED = 1650;
 
 // Other constants
-const int16_t TAKEOFF_HEIGHT_MM = 450; // Target height for takeoff in mm
+const int16_t TAKEOFF_HEIGHT_MM = 600; // Target height for takeoff in mm
 const int16_t LANDING_DISTANCE_MM = 60; // Distance from sensor that triggers landing sequence
 
 // When the drone goes above this height, initiate landing sequence

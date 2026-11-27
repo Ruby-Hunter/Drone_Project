@@ -68,5 +68,5 @@ void derivative(uint16_t& plant, float curVal, float prevVal, float desired, flo
 }
 
 double correctAltitude(int16_t lidar_distance_mm, float accel_x_g, float accel_y_g){
-  return lidar_distance_mm / sqrt(1 + pow(tan(accel_x_g), 2) + pow(tan(accel_y_g), 2)); // Correct for tilt
+  return lidar_distance_mm / sqrt(1 + pow(tan(abs(accel_x_g)), 2) + pow(tan(abs(accel_y_g)), 2)); // Correct for tilt
 }
