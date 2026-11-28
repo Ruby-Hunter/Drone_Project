@@ -22,7 +22,6 @@ void balanceAltitudeLidar(
     SensorDataHistory sHistory, int16_t desiredHeight_mm
 ); // Balances altitude based off of lidar sensor
 
-void takeOff(int16_t distance_mm); // Takeoff sequence
 void constrain_hover_pwm();
 
 const String &printSpeeds(); // Prints out current motor speeds

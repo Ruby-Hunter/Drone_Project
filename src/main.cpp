@@ -22,6 +22,8 @@ SensorDataHistory sDataHist{}; // History of sensor data for PID control
 float basePressure, hoverPressure;
 float altitude;
 
+int16_t target_height_mm = LANDING_DISTANCE_MM * 2;
+
 // For Sending to Saleae
 int16_t pwmx, pwmy, pwmz, pwmdist, pwmpres;
 
@@ -96,8 +98,7 @@ void loop() { // Main loop runs every MAIN_DELAY_MS ms
             updateHistory(sDataHist, sData);
         }
 
-        if (millis() - ticks.sensor >=
-            SENSOR_DELAY_MS) { // TODO: Check how long reading sensors takes
+        if (millis() - ticks.sensor >= SENSOR_DELAY_MS) { // TODO: Check how long reading sensors takes
             ticks.sensor = millis();
 
             readSensorData();
@@ -168,8 +169,7 @@ void stateChanges() {
             // currentState = TAKEOFF;
             // Serial.println("+ Readings Stable, ready for takeoff");
             if (++takeoff_count >=
-                STARTUP_TIME_MS /
-                    MAIN_DELAY_MS) { // If readings have been stable for 3 seconds, takeoff
+                STARTUP_TIME_MS / MAIN_DELAY_MS) { // If readings have been stable for 3 seconds, takeoff
                 Serial.println("+ Readings Stable, ready for takeoff");
                 currentState = TAKEOFF;
             }
@@ -228,8 +228,7 @@ void stateActions() {
         readPressure(sData);
         basePressure = sData.pressure.pressure;
         hoverPressure =
-            basePressure +
-            TAKEOFF_HEIGHT_MM * PRESSURE_CHANGE_TO_ALTITUDE_MM; // Set to hover to 1m above base
+            basePressure + TAKEOFF_HEIGHT_MM * PRESSURE_CHANGE_TO_ALTITUDE_MM; // Set to hover to 1m above base
         break;
 
     case STARTING:
@@ -244,7 +243,10 @@ void stateActions() {
         // takeOff(averageData.lidar_distance_mm);
         balancePitch(sDataHist);
         balanceRoll(sDataHist);
-        balanceAltitudeLidar(sDataHist, TAKEOFF_HEIGHT_MM);
+        if (target_height_mm < TAKEOFF_HEIGHT_MM) {
+            target_height_mm += TAKEOFF_DELTA_MM;
+        }
+        balanceAltitudeLidar(sDataHist, target_height_mm);
         constrain_hover_pwm();
         writeESCs();
         break;
@@ -401,9 +403,7 @@ void sendReadings(const SensorData &data) { // Send readings to Operator
     out_string += "   Dist (mm): ";
     out_string += String(data.lidar_distance_mm);
     out_string += " | DistCorr (mm): ";
-    out_string += String(
-        correctAltitude(data.lidar_distance_mm, data.accel_x_g, data.accel_y_g)
-    ); // Correct for tilt
+    out_string += String(correctAltitude(data.lidar_distance_mm, data.accel_x_g, data.accel_y_g)); // Correct for tilt
     out_string += " | BasPres (hPa): ";
     out_string += String(basePressure);
     out_string += " | Pres (hPa): ";
@@ -462,9 +462,8 @@ void land() { // Landing sequence
 
     while ((getSpeed(1) + getSpeed(2) + getSpeed(3) + getSpeed(4)) > 4800) {
         readSensorData();
-        if (sData.pressure.pressure <
-            sDataHist.pressure[sDataHist.index - 1].pressure -
-                PRESSURE_THRESHOLD_HPA) { // if drone is falling, don't adjust motors
+        if (sData.pressure.pressure < sDataHist.pressure[sDataHist.index - 1].pressure -
+                                          PRESSURE_THRESHOLD_HPA) { // if drone is falling, don't adjust motors
             continue;
         } else { // if drone is not falling, decrease motor speed
             changeSpeed(-1);

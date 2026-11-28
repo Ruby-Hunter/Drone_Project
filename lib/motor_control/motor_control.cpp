@@ -100,75 +100,53 @@ void stopMotors() {
 }
 
 void balancePitch(SensorDataHistory sHistory) {
-    // TODO: Tune PID constants, set desired value to variable
     float pitch = sHistory.accel_x_g[sHistory.imu_idx];
     pitch = constrain(pitch, -1.5, 1.5); // Limit pitch to prevent extreme motor changes
 
-    uint16_t speed_change_u = 100;
-    proportional(speed_change_u, pitch, DESIRED_PITCH, P_PITCH, 1);
-    integral(speed_change_u, sHistory.accel_x_g, DESIRED_PITCH, I_PITCH, 1);
-    derivative(
-        speed_change_u, pitch, sHistory.accel_x_g[sHistory.prev_imu_idx], DESIRED_PITCH, D_PITCH, 1
-    );
-    int16_t speed_change = 100 - speed_change_u; // Speed change is neg when it should be pos
+    int16_t speed_change = 0;
+    float error = DESIRED_PITCH - pitch;
+    float last_error = DESIRED_PITCH - sHistory.accel_x_g[sHistory.prev_imu_idx];
+    float derErr = (error - last_error) / IMU_DT;
+
+    proportional(speed_change, error, P_PITCH, 1);
+    integral(speed_change, sHistory.accel_x_g, DESIRED_PITCH, I_PITCH, 1);
+    derivative(speed_change, derErr, D_PITCH, 0);
     speed_change = constrain(speed_change, -MAX_PWM_CHANGE, MAX_PWM_CHANGE);
 
     // Serial.print("Pitch: "); Serial.print(pitch); Serial.print(", Speed Change: ");
     // Serial.println(speed_change);
 
-    // if(pitch > (0 + MOTION_THRESHOLD)){ // if it pitches too far forwards, increase front motor
-    // speeds
     motor_1_Speed += speed_change;
     motor_2_Speed += speed_change;
     motor_3_Speed -= speed_change;
     motor_4_Speed -= speed_change;
-    // }
-    // else if(pitch < (0 - MOTION_THRESHOLD)){ // pitch too far backwards, increase back motor
-    // speeds
-    //   motor_3_Speed += speed_change;
-    //   motor_4_Speed += speed_change;
-    //   motor_1_Speed -= speed_change / 2;
-    //   motor_2_Speed -= speed_change / 2;
-    // }
 }
 
 void balanceRoll(SensorDataHistory sHistory) {
-    // TODO: Tune PID constants, set desired value to variable
     float roll = sHistory.accel_y_g[sHistory.imu_idx];
     roll = constrain(roll, -1.5, 1.5); // Limit roll to prevent extreme motor changes
 
-    uint16_t speed_change_u = 100;
-    proportional(speed_change_u, roll, DESIRED_ROLL, P_ROLL, 1);
-    integral(speed_change_u, sHistory.accel_y_g, DESIRED_ROLL, I_ROLL, 1);
-    derivative(
-        speed_change_u, roll, sHistory.accel_y_g[sHistory.prev_imu_idx], DESIRED_ROLL, D_ROLL, 1
-    );
-    int16_t speed_change = 100 - speed_change_u; // Speed change is neg when it should be pos
+    int16_t speed_change = 0;
+    float error = DESIRED_ROLL - roll;
+    float last_error = DESIRED_ROLL - sHistory.accel_x_g[sHistory.prev_imu_idx];
+    float derErr = (error - last_error) / IMU_DT;
+
+    proportional(speed_change, error, P_ROLL, 1);
+    integral(speed_change, sHistory.accel_x_g, DESIRED_ROLL, I_ROLL, 1);
+    derivative(speed_change, derErr, D_ROLL, 0);
     speed_change = constrain(speed_change, -MAX_PWM_CHANGE, MAX_PWM_CHANGE);
 
     // Serial.print("Roll: "); Serial.print(roll); Serial.print(", Speed Change: ");
     // Serial.println(speed_change);
 
-    // if(roll > (0 + MOTION_THRESHOLD)){ // if it rolls too far right, increase right (2, 3) motor
-    // speeds
     motor_2_Speed += speed_change;
     motor_3_Speed += speed_change;
     motor_1_Speed -= speed_change;
     motor_4_Speed -= speed_change;
-    // }
-    // else if(roll < (0 - MOTION_THRESHOLD)){ // roll too far left, increase left (1, 4) motor
-    // speeds
-    //   motor_1_Speed += speed_change;
-    //   motor_4_Speed += speed_change;
-    //   motor_2_Speed -= speed_change / 2;
-    //   motor_3_Speed -= speed_change / 2;
-    // }
 }
 
 void balanceAltitude(SensorDataHistory sHistory, float hoverPressure) {
-    proportional(
-        motor_1_Speed, sHistory.pressure[sHistory.index].pressure, hoverPressure, P_ALTITUDE, 1
-    );
+    proportional(motor_1_Speed, sHistory.pressure[sHistory.index].pressure, hoverPressure, P_ALTITUDE, 1);
     // int16_t pressureError = hoverPressure - pressure;
     // if(pressure < (hoverPressure - PRESSURE_THRESHOLD_HPA)){ // drone is falling
     //   changeSpeed(map(pressureError,
@@ -190,46 +168,19 @@ void balanceAltitude(SensorDataHistory sHistory, float hoverPressure) {
 void balanceAltitudeLidar(SensorDataHistory sHistory, int16_t desiredHeight_mm) {
     // TODO: Tune PID constants
     uint16_t lidar_distance_mm = sHistory.lidar_distance_mm[sHistory.index];
-    // lidar_distance_mm = correctAltitude(lidar_distance_mm, sHistory.accel_x_g[sHistory.imu_idx],
-    // sHistory.accel_y_g[sHistory.imu_idx]);
-    uint16_t speed_change_u = 100; // Give it a buffer so we don't have to change PID plant type
-    proportional(speed_change_u, lidar_distance_mm, desiredHeight_mm, P_ALTITUDE, 1);
-    integral(speed_change_u, sHistory.lidar_distance_mm, desiredHeight_mm, I_ALTITUDE, 0);
-    derivative(
-        speed_change_u, lidar_distance_mm, sHistory.lidar_distance_mm[sHistory.prev_index],
-        desiredHeight_mm, D_ALTITUDE, 0
-    );
-    int16_t speed_change = speed_change_u - 100; // Keep this, it works right here
-    speed_change =
-        sqrt(abs(speed_change)) * (speed_change < 0 ? -1 : 1); // Make it a square root function
+
+    int16_t speed_change = 0;
+    float error = desiredHeight_mm - lidar_distance_mm;
+    float last_error = desiredHeight_mm - sHistory.lidar_distance_mm[sHistory.prev_index];
+    float derErr = (error - last_error) / SENS_DT;
+
+    proportional(speed_change, error, P_ALTITUDE, 1);
+    integral(speed_change, sHistory.lidar_distance_mm, desiredHeight_mm, I_ALTITUDE, 1);
+    derivative(speed_change, derErr, D_ALTITUDE, 0);
+
+    // speed_change = sqrt(abs(speed_change)) * (speed_change < 0 ? -1 : 1); // Make it a square root function
     speed_change = constrain(speed_change, -MAX_PWM_CHANGE, MAX_PWM_CHANGE);
     changeSpeed(speed_change);
-
-    // int16_t height_diff_mm = sHistory.lidar_distance_mm[sHistory.index] - desiredHeight_mm;
-
-    // if(sHistory.lidar_distance_mm[sHistory.index] < (desiredHeight_mm - ALTITUDE_THRESHOLD_MM)){
-    //   changeSpeed(map(height_diff_mm, 0, height_diff_mm*10, 1, 3));
-    // }
-    // else if(sHistory.lidar_distance_mm[sHistory.index] > (desiredHeight_mm +
-    // ALTITUDE_THRESHOLD_MM)){
-    //   changeSpeed(map(height_diff_mm, -height_diff_mm*10, 0, -3, -1));
-    // }
-}
-
-void takeOff(int16_t distance_mm) {
-    // Gradually increase speed based on distance from target height
-    static int16_t lastError = TAKEOFF_HEIGHT_MM;
-    uint16_t error = TAKEOFF_HEIGHT_MM - distance_mm;
-
-    // Proportional control based on distance from target height
-    int16_t change = TAKEOFF_SPEED * ((error) / TAKEOFF_HEIGHT_MM) + 2;
-    // Derivative control based on change in distance from target height
-    change +=
-        map(error - lastError, -TAKEOFF_HEIGHT_MM, TAKEOFF_HEIGHT_MM, -MAX_PWM_CHANGE,
-            MAX_PWM_CHANGE);
-
-    lastError = error;
-    changeSpeed(change);
 }
 
 void forceLand() { // Force the drone to land if pressure sensor isn't working
@@ -286,6 +237,4 @@ bool motorSpeedsLessThan(uint16_t speed) {
     return getSpeed(1) < speed && getSpeed(2) < speed && getSpeed(3) < speed && getSpeed(4) < speed;
 }
 
-uint16_t getMotorSpeedAverage() {
-    return (getSpeed(1) + getSpeed(2) + getSpeed(3) + getSpeed(4)) / 4;
-}
+uint16_t getMotorSpeedAverage() { return (getSpeed(1) + getSpeed(2) + getSpeed(3) + getSpeed(4)) / 4; }
