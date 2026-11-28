@@ -28,10 +28,15 @@ int16_t pwmx, pwmy, pwmz, pwmdist, pwmpres;
 // State Machine states
 enum State { OFF, INIT, STARTING, TAKEOFF, HOVERING, FLYING, LANDING, TESTING };
 uint8_t currentState = OFF;
-uint32_t lastMainTick = 0;
-uint32_t lastSensorTick = 0;
-uint32_t lastIMUTick = 0;
-uint32_t lastSerialTick = 0;
+
+struct Ticks {
+    uint32_t main{0};
+    uint32_t serial{0};
+    uint32_t imu{0};
+    uint32_t sensor{0};
+};
+Ticks ticks{};
+
 uint8_t power_off_count = 0; // If read 10 consecutive power offs, switch to OFF state
 uint8_t takeoff_count = 0;   // If sensors are stable STARTUP_TIME_MS/MAIN_DELAY_MS times, takeoff
 
@@ -69,31 +74,31 @@ void setup() {
 }
 
 void loop() { // Main loop runs every MAIN_DELAY_MS ms
-    if (millis() - lastMainTick >= MAIN_DELAY_MS) {
-        lastMainTick = millis();
+    if (millis() - ticks.main >= MAIN_DELAY_MS) {
+        ticks.main = millis();
         averageData = averageHistory(sDataHist, MAIN_AVERAGE_SAMPLES);
         stateMachine();
         // Serial.println("Tick");
     }
 
-    if (millis() - lastSerialTick >= SERIAL_DELAY_MS) {
-        lastSerialTick = millis();
+    if (millis() - ticks.serial >= SERIAL_DELAY_MS) {
+        ticks.serial = millis();
         serialData = averageHistory(sDataHist, SERIAL_AVERAGE_SAMPLES);
         sendReadings(serialData);
         // sendLogs(serialData);
     }
 
     if (currentState >= STARTING) {
-        if (millis() - lastIMUTick >= IMU_DELAY_MS) {
-            lastIMUTick = millis();
+        if (millis() - ticks.imu >= IMU_DELAY_MS) {
+            ticks.imu = millis();
             readGyro(sData);
             advanceIMUIndex(sDataHist);
             updateHistory(sDataHist, sData);
         }
 
-        if (millis() - lastSensorTick >=
+        if (millis() - ticks.sensor >=
             SENSOR_DELAY_MS) { // TODO: Check how long reading sensors takes
-            lastSensorTick = millis();
+            ticks.sensor = millis();
 
             readSensorData();
         }
