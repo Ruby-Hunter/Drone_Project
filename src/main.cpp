@@ -5,9 +5,9 @@ Desc:     Runs the main program, setting everything up and then ticking a SyncSM
 */
 
 #include "config.h"
-#include "motor_control.h"
+#include "motor_control.hpp"
 #include "remote_control.h"
-#include "sensors.h"
+#include "sensors.hpp"
 #include "utils.h"
 #include <Arduino.h>
 #include <Servo.h>
@@ -15,13 +15,16 @@ Desc:     Runs the main program, setting everything up and then ticking a SyncSM
 #include <cstring>
 
 SensorData sData{}; // Most recent sensor data
-SensorData averageData{};
 SensorData serialData{};
 SensorDataHistory sDataHist{}; // History of sensor data for PID control
+
+MotorControl motors;
 
 float basePressure, hoverPressure;
 float altitude;
 
+float target_pitch = DESIRED_PITCH;
+float target_roll = DESIRED_ROLL;
 int16_t target_height_mm = LANDING_DISTANCE_MM * 2;
 
 // For Sending to Saleae
@@ -34,19 +37,21 @@ uint8_t currentState = OFF;
 struct Ticks {
     uint32_t main{0};
     uint32_t serial{0};
-    uint32_t imu{0};
     uint32_t sensor{0};
 };
 Ticks ticks{};
 
-uint8_t power_off_count = 0; // If read 10 consecutive power offs, switch to OFF state
-uint8_t takeoff_count = 0;   // If sensors are stable STARTUP_TIME_MS/MAIN_DELAY_MS times, takeoff
+struct Counts {
+    uint32_t power_off = 0; // If read 10 consecutive power offs, switch to OFF state
+    uint32_t starting = 0;  // If sensors are stable MAX_STARTUP_COUNT times, takeoff
+    uint32_t landing = 0;   // If drone is below LANDING_DISTANCE_MM for MAX_LANDED_COUNT times, stop motors
+};
+Counts counts;
 
 msgData msg;
 
 /* ----- FUNCTION DECLARATIONS ----- */
 void setupPins();
-void setupServos();
 void setupRC();
 void setupSerial();
 void stateChanges();
@@ -55,11 +60,11 @@ void stateMachine();
 bool reachedTakeoffHeight();
 bool outsideHoveringHeight();
 bool landSignal();
+bool reachedLandingDist();
 void readSensorData();
 void sendLogs(const SensorData &data);
 void sendReadings(const SensorData &data);
 SensorData averageHistory(const SensorDataHistory &history, uint8_t sampleCount);
-void land();
 void rcISR();
 void tripleBlink();
 void fiveBlink();
@@ -67,7 +72,10 @@ void fiveBlink();
 void setup() {
     setupPins();
     setupSerial();
-    setupServos();
+
+    motors.motorInit();
+    Serial.println("Servos initialized");
+
     setupSensors();
     // setupRC();
     Serial.println("Setup complete");
@@ -78,7 +86,6 @@ void setup() {
 void loop() { // Main loop runs every MAIN_DELAY_MS ms
     if (millis() - ticks.main >= MAIN_DELAY_MS) {
         ticks.main = millis();
-        averageData = averageHistory(sDataHist, MAIN_AVERAGE_SAMPLES);
         stateMachine();
         // Serial.println("Tick");
     }
@@ -91,31 +98,18 @@ void loop() { // Main loop runs every MAIN_DELAY_MS ms
     }
 
     if (currentState >= STARTING) {
-        if (millis() - ticks.imu >= IMU_DELAY_MS) {
-            ticks.imu = millis();
-            readGyro(sData);
-            advanceIMUIndex(sDataHist);
-            updateHistory(sDataHist, sData);
-        }
-
         if (millis() - ticks.sensor >= SENSOR_DELAY_MS) { // TODO: Check how long reading sensors takes
             ticks.sensor = millis();
-
             readSensorData();
         }
     }
 }
 
-/* ----- SETUP FUNCTIONS ----- */
+// MARK: SETUP FUNCS
 void setupPins() {
     pinMode(DRONE_POWER, INPUT);
     pinMode(LED_PIN, OUTPUT);
     digitalWrite(PC13, HIGH); // LED off
-}
-
-void setupServos() {
-    motor_init();
-    Serial.println("Servos initialized");
 }
 
 void setupRC() { remote_control_init(&msg); }
@@ -132,19 +126,19 @@ void setupSerial() {
     Serial.println("USB CDC setup complete");
 }
 
-/* ----- STATE MACHINE FUNCTIONS ----- */
+// MARK: STATE MACH
 void stateMachine() {                // State machine for drone
     if (!digitalRead(DRONE_POWER)) { // Failsafe
-        power_off_count++;
-        if (power_off_count > 10) {
+        counts.power_off++;
+        if (counts.power_off > 10) {
             // Serial.println("=========== Power off detected ===========");
             if (currentState != OFF && currentState != TESTING) {
                 currentState = OFF;
-                stopMotors();
+                motors.stopMotors();
             }
         }
     } else {
-        power_off_count = 0;
+        counts.power_off = 0;
     }
 
     stateChanges();
@@ -164,17 +158,18 @@ void stateChanges() {
         currentState = STARTING;
         break;
 
-    case STARTING: // readingsStable(averageData)
+    case STARTING:
         if (1) {
-            // currentState = TAKEOFF;
             // Serial.println("+ Readings Stable, ready for takeoff");
-            if (++takeoff_count >=
-                STARTUP_TIME_MS / MAIN_DELAY_MS) { // If readings have been stable for 3 seconds, takeoff
+            if (++counts.starting >= MAX_STARTUP_COUNT &&
+                basePressure > 0.0f) { // If readings have been stable, takeoff
                 Serial.println("+ Readings Stable, ready for takeoff");
+                setBasePressure(basePressure);
+                counts.starting = 0;
                 currentState = TAKEOFF;
             }
         } else {
-            takeoff_count = 0;
+            counts.starting = 0;
         }
         break;
 
@@ -203,10 +198,18 @@ void stateChanges() {
         break;
 
     case LANDING:
-        if (getMotorSpeedAverage() <= START_SPEED) {
-            currentState = TESTING;
-            fiveBlink();
+        if (reachedLandingDist()) {
+            if (++counts.landing >= MAX_LANDED_COUNT) {
+                counts.landing = 0;
+                motors.stopMotors();
+                motors.writeESCs();
+                currentState = TESTING;
+                fiveBlink();
+            }
+        } else {
+            counts.landing = 0;
         }
+
         break;
     }
 }
@@ -216,131 +219,138 @@ void stateActions() {
     case OFF:
         // Serial.println("--- Motors off ---");
         digitalWrite(LED_PIN, HIGH);
-        stopMotors();
+        motors.stopMotors();
         break;
 
     case INIT:
         Serial.println("--- INIT ---");
-        stopMotors();
+        motors.stopMotors();
         fiveBlink();
         delay(STARTUP_TIME_MS); // Wait for ESCs to initialize
-
-        readPressure(sData);
-        basePressure = sData.pressure.pressure;
-        hoverPressure =
-            basePressure + TAKEOFF_HEIGHT_MM * PRESSURE_CHANGE_TO_ALTITUDE_MM; // Set to hover to 1m above base
         break;
 
     case STARTING:
         // Serial.println("--- Starting ---");
-        setSpeed(START_SPEED);
-        writeESCs();
+        motors.setSpeed(START_SPEED);
+        motors.writeESCs();
+        readPressure(sData);
+        if (sData.pressure.pressure > 0.0f) {
+            alphaFilter(basePressure, sData.pressure.pressure);
+        }
         break;
 
     case TAKEOFF:
         // Serial.println("--- Takeoff ---");
 
-        // takeOff(averageData.lidar_distance_mm);
-        balancePitch(sDataHist);
-        balanceRoll(sDataHist);
+        // Balance pitch, roll, height
+        motors.balancePitch(sDataHist, target_pitch);
+        motors.balanceRoll(sDataHist, target_roll);
+        motors.balanceAltitude(sDataHist, target_height_mm);
+
+        // Increase takeoff target gradually up to target height, balance height
         if (target_height_mm < TAKEOFF_HEIGHT_MM) {
             target_height_mm += TAKEOFF_DELTA_MM;
         }
-        balanceAltitudeLidar(sDataHist, target_height_mm);
-        constrain_hover_pwm();
-        writeESCs();
+
+        // Limit PWM signals to general hover ranges
+        motors.constrain_hover_pwm();
+        motors.writeESCs();
         break;
 
     case HOVERING:
         // Serial.println("--- Hovering ---");
 
-        balancePitch(sDataHist);
-        balanceRoll(sDataHist);
-        // balanceAltitude(sData.pressure.pressure, hoverPressure);
-        balanceAltitudeLidar(sDataHist, TAKEOFF_HEIGHT_MM);
-        constrain_hover_pwm();
-        writeESCs();
+        // Balance pitch, roll, height
+        motors.balancePitch(sDataHist, target_pitch);
+        motors.balanceRoll(sDataHist, target_roll);
+        motors.balanceAltitude(sDataHist, target_height_mm);
+
+        // Limit PWM signals to general hover ranges
+        motors.constrain_hover_pwm();
+        motors.writeESCs();
         break;
 
     case FLYING:
         // Serial.println("--- Flying ---");
 
-        if (xStable(msg))
-            balancePitch(sDataHist); // Keep balanced if no move command, else move
-        else
-            moveX(msg.x_change);
-        if (yStable(msg))
-            balanceRoll(sDataHist);
-        else
-            moveY(msg.y_change);
-        balanceAltitudeLidar(sDataHist, TAKEOFF_HEIGHT_MM);
+        // bool conn = receiveCommand();
+        // if !conn for a set amount of time:
+        // balance at DESIRED values, etc balance target values
 
-        writeESCs();
+        // Balance drone at target values
+        motors.balancePitch(sDataHist, target_pitch); // Keep balanced if no move command, else move
+        motors.balanceRoll(sDataHist, target_roll);
+        motors.balanceAltitude(sDataHist, target_height_mm);
+
+        motors.writeESCs();
         break;
 
     case LANDING:
         // Serial.println("--- Landing Sequence ---");
         digitalWrite(LED_PIN, HIGH);
 
-        forceLand();
-        balancePitch(sDataHist);
-        balanceRoll(sDataHist);
-        // if(averageData.lidar_distance_mm > LANDING_DISTANCE_MM){
-        //   balanceAltitudeLidar(sDataHist, LANDING_DISTANCE_MM);
-        // } else {
-        //   setSpeed(STOP_SPEED);
-        // }
-        // land();
+        motors.balancePitch(sDataHist, target_pitch);
+        motors.balanceRoll(sDataHist, target_roll);
+        motors.balanceAltitude(sDataHist, target_height_mm);
+
+        if (target_height_mm >= LANDING_DISTANCE_MM) {
+            target_height_mm -= TAKEOFF_DELTA_MM;
+        }
+
+        motors.writeESCs();
         break;
 
     case TESTING: // Just read values and print them
         // Serial.println("--- Testing ---");
         digitalWrite(LED_PIN, HIGH);
-        stopMotors();
-        writeESCs(); // write motor speeds
+        motors.stopMotors();
+        motors.writeESCs();
 
         // delay(500 - MAIN_DELAY_MS);
         break;
     }
 }
 
+// MARK: LOGIC CHECKS
+
 bool reachedTakeoffHeight() { // Returns true if drone is at or above takeoff height
-    return {abs(averageData.lidar_distance_mm - TAKEOFF_HEIGHT_MM) <= ALTITUDE_THRESHOLD_MM};
+    return {sDataHist.avgLidarDist - SENSOR_HEIGHT_MM >= TAKEOFF_HEIGHT_MM - ALTITUDE_THRESHOLD_MM};
 }
 
 bool outsideHoveringHeight() { // Returns true if drone is outside of its min/max height
-    return {
-        averageData.lidar_distance_mm < LANDING_DISTANCE_MM ||
-        averageData.pressure.pressure > (HEIGHT_LIMIT_HPA + basePressure)
-    };
+    return {landSignal() || sData.altitude_mm > HEIGHT_LIMIT_MM};
 }
 
-bool landSignal() { // Returnns true if signal to land has been recieved
-    return {averageData.lidar_distance_mm < LANDING_DISTANCE_MM};
+bool landSignal() { // Returns true if signal to land has been recieved
+    return {sDataHist.avgLidarDist < LANDING_DISTANCE_MM};
 }
 
-/* ----- SENSOR READING FUNCTIONS ----- */
+bool reachedLandingDist() {
+    return (sDataHist.avgLidarDist - SENSOR_HEIGHT_MM) < LANDING_DIST_FLOAT_MM + ALTITUDE_THRESHOLD_MM;
+}
+
+// MARK: SENS READS
 void readSensorData() {
     readSensors(sData);
-    advanceIndex(sDataHist);
-    updateHistory(sDataHist, sData);
+    sDataHist.advanceIndex();
+    sDataHist.updateHistory(sData);
 }
 
 void sendLogs(const SensorData &data) {
     Serial.print("DATA,");
     Serial.print(millis());
     Serial.print(",");
-    Serial.print(data.accel_x_g, 4);
+    Serial.print(data.imudata.accel_x_g, 4);
     Serial.print(",");
-    Serial.print(data.accel_y_g, 4);
+    Serial.print(data.imudata.accel_y_g, 4);
     Serial.print(",");
-    Serial.print(data.accel_z_g, 4);
+    Serial.print(data.imudata.accel_z_g, 4);
     Serial.print(",");
-    Serial.print(data.gyro_x_dps, 3);
+    Serial.print(data.imudata.gyro_x_dps, 3);
     Serial.print(",");
-    Serial.print(data.gyro_y_dps, 3);
+    Serial.print(data.imudata.gyro_y_dps, 3);
     Serial.print(",");
-    Serial.print(data.gyro_z_dps, 3);
+    Serial.print(data.imudata.gyro_z_dps, 3);
     Serial.print(",");
     Serial.print(data.lidar_distance_mm);
     Serial.print(",");
@@ -355,7 +365,7 @@ void sendReadings(const SensorData &data) { // Send readings to Operator
     out_string.reserve(512);
     out_string = "";
 
-    out_string += printSpeeds();
+    out_string += motors.printSpeeds();
 
     out_string += "State: -- ";
     switch (currentState) {
@@ -387,23 +397,23 @@ void sendReadings(const SensorData &data) { // Send readings to Operator
     out_string += " --\r\n";
 
     out_string += "   Acc X (g): ";
-    out_string += String(data.accel_x_g);
+    out_string += String(data.imudata.accel_x_g);
     out_string += " | Acc Y (g): ";
-    out_string += String(data.accel_y_g);
+    out_string += String(data.imudata.accel_y_g);
     out_string += " | Acc Z (g): ";
-    out_string += String(data.accel_z_g);
+    out_string += String(data.imudata.accel_z_g);
     out_string += " | Gyro X (dps): ";
-    out_string += String(data.gyro_x_dps);
+    out_string += String(data.imudata.gyro_x_dps);
     out_string += " | Gyro Y (dps): ";
-    out_string += String(data.gyro_y_dps);
+    out_string += String(data.imudata.gyro_y_dps);
     out_string += " | Gyro Z (dps): ";
-    out_string += String(data.gyro_z_dps);
+    out_string += String(data.imudata.gyro_z_dps);
     out_string += "\r\n";
 
     out_string += "   Dist (mm): ";
     out_string += String(data.lidar_distance_mm);
     out_string += " | DistCorr (mm): ";
-    out_string += String(correctAltitude(data.lidar_distance_mm, data.accel_x_g, data.accel_y_g)); // Correct for tilt
+    out_string += String(correctAltitude(data.lidar_distance_mm, data.imudata.accel_x_g, data.imudata.accel_y_g));
     out_string += " | BasPres (hPa): ";
     out_string += String(basePressure);
     out_string += " | Pres (hPa): ";
@@ -421,33 +431,28 @@ SensorData averageHistory(const SensorDataHistory &history, uint8_t sampleCount)
     if (sampleCount == 0) {
         return average; // Avoid division by zero
     }
+    sampleCount = min(sampleCount, NUM_DATA_VALS);
+
     int32_t lidar_distance_mm_sum = 0;
     for (uint8_t i = 0; i < sampleCount; i++) {
-        int index = (history.index + NUM_DATA_VALS - i) % NUM_DATA_VALS;
-
-        lidar_distance_mm_sum += history.lidar_distance_mm[index];
-        average.pressure.pressure += history.pressure[index].pressure;
+        const auto &sample = history.data[(history.index + NUM_DATA_VALS - i) % NUM_DATA_VALS];
+        lidar_distance_mm_sum += sample.lidar_distance_mm;
+        average.pressure.pressure += sample.pressure.pressure;
+        average.imudata.accel_x_g += sample.imudata.accel_x_g;
+        average.imudata.accel_y_g += sample.imudata.accel_y_g;
+        average.imudata.accel_z_g += sample.imudata.accel_z_g;
+        average.imudata.gyro_x_dps += sample.imudata.gyro_x_dps;
+        average.imudata.gyro_y_dps += sample.imudata.gyro_y_dps;
+        average.imudata.gyro_z_dps += sample.imudata.gyro_z_dps;
     }
 
-    for (uint8_t i = 0; i < sampleCount * IMU_SAMPLES_FACTOR; i++) {
-        int imu_idx = (history.imu_idx + NUM_DATA_VALS - i) % NUM_DATA_VALS;
+    average.imudata.accel_x_g /= sampleCount;
+    average.imudata.accel_y_g /= sampleCount;
+    average.imudata.accel_z_g /= sampleCount;
 
-        average.accel_x_g += history.accel_x_g[imu_idx];
-        average.accel_y_g += history.accel_y_g[imu_idx];
-        average.accel_z_g += history.accel_z_g[imu_idx];
-
-        average.gyro_x_dps += history.gyro_x_dps[imu_idx];
-        average.gyro_y_dps += history.gyro_y_dps[imu_idx];
-        average.gyro_z_dps += history.gyro_z_dps[imu_idx];
-    }
-
-    average.accel_x_g /= sampleCount * IMU_SAMPLES_FACTOR;
-    average.accel_y_g /= sampleCount * IMU_SAMPLES_FACTOR;
-    average.accel_z_g /= sampleCount * IMU_SAMPLES_FACTOR;
-
-    average.gyro_x_dps /= sampleCount * IMU_SAMPLES_FACTOR;
-    average.gyro_y_dps /= sampleCount * IMU_SAMPLES_FACTOR;
-    average.gyro_z_dps /= sampleCount * IMU_SAMPLES_FACTOR;
+    average.imudata.gyro_x_dps /= sampleCount;
+    average.imudata.gyro_y_dps /= sampleCount;
+    average.imudata.gyro_z_dps /= sampleCount;
 
     average.lidar_distance_mm = lidar_distance_mm_sum / sampleCount;
     average.pressure.pressure /= sampleCount;
@@ -455,33 +460,10 @@ SensorData averageHistory(const SensorDataHistory &history, uint8_t sampleCount)
     return average;
 }
 
-/* ----- MOTOR CONTROL FUNCTIONS ----- */
-void land() { // Landing sequence
-    readSensorData();
-    static float curPressure = averageData.pressure.pressure;
-
-    while ((getSpeed(1) + getSpeed(2) + getSpeed(3) + getSpeed(4)) > 4800) {
-        readSensorData();
-        if (sData.pressure.pressure < sDataHist.pressure[sDataHist.index - 1].pressure -
-                                          PRESSURE_THRESHOLD_HPA) { // if drone is falling, don't adjust motors
-            continue;
-        } else { // if drone is not falling, decrease motor speed
-            changeSpeed(-1);
-            writeESCs();
-        }
-        delay(80);
-    }
-    for (int pwm = 1150; pwm >= STOP_SPEED; pwm -= 5) {
-        setSpeed(pwm);
-        writeESCs();
-        delay(80);
-    }
-}
-
 /* ----- RC Functions ----- */
 void rcISR() {
-    moveX(msg.x_change);
-    moveY(msg.y_change);
+    motors.moveX(msg.x_change);
+    motors.moveY(msg.y_change);
     hoverPressure += msg.z_change;
 }
 
